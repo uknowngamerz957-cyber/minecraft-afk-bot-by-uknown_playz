@@ -1,4 +1,4 @@
-// index.js - full 24/7 mineflayer entry: config/env, alt rotation, throttle backoff, chat cmds, 3D viewer & web screen
+// index.js - clean 24/7 mineflayer entry with config/env IP, throttle backoff, alt rotation & web view
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -12,12 +12,19 @@ try {
 } catch (_) {}
 
 let fileCfg = {};
-const cfgPath = path.join(__dirname, 'config.json');
-if (fs.existsSync(cfgPath)) {
+const candidatePaths = [
+  path.join(__dirname, 'config.json'),
+  path.join(process.cwd(), 'config.json'),
+  path.join(__dirname, '..', 'config.json'),
+];
+const foundCfgPath = candidatePaths.find((p) => fs.existsSync(p));
+
+if (foundCfgPath) {
   try {
-    fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    fileCfg = JSON.parse(fs.readFileSync(foundCfgPath, 'utf8'));
+    console.log(`[bot] Loaded config from: ${foundCfgPath}`);
   } catch (err) {
-    console.log(`[bot] config.json read warning: ${err.message}`);
+    console.log(`[bot] config.json read warning (${foundCfgPath}): ${err.message}`);
   }
 }
 
@@ -28,25 +35,28 @@ const ALT_USERNAMES = [
   'Hillfighter001',
 ];
 
+const rawHost = String(fileCfg.host || fileCfg.ip || process.env.MC_HOST || '').trim();
+const cleanHost = rawHost.replace(/:\d+$/, '');
+
 const cfg = {
-  host: process.env.MC_HOST || fileCfg.host || fileCfg.ip || 'privatesmp-14sP.aternos.me',
-  port: Number(process.env.MC_PORT || fileCfg.port || 25565),
-  usernames: process.env.MC_USERNAMES
-    ? process.env.MC_USERNAMES.split(',').map((s) => s.trim()).filter(Boolean)
-    : Array.isArray(fileCfg.usernames) && fileCfg.usernames.length
-      ? fileCfg.usernames
+  host: cleanHost,
+  port: Number(fileCfg.port ?? process.env.MC_PORT ?? 25565),
+  usernames: Array.isArray(fileCfg.usernames) && fileCfg.usernames.length
+    ? fileCfg.usernames
+    : process.env.MC_USERNAMES
+      ? process.env.MC_USERNAMES.split(',').map((s) => s.trim()).filter(Boolean)
       : ALT_USERNAMES,
-  version: process.env.MC_VERSION || fileCfg.version || '1.21.11',
-  auth: process.env.MC_AUTH || fileCfg.auth || 'offline',
-  hitsToFight: Number(process.env.HITS_TO_FIGHT || fileCfg.hitsToFight || 2),
-  viewerPort: Number(process.env.VIEWER_PORT || fileCfg.viewerPort || 3007),
-  viewerFirstPerson: process.env.VIEWER_FIRST_PERSON !== undefined
-    ? process.env.VIEWER_FIRST_PERSON === 'true'
-    : fileCfg.viewerFirstPerson !== undefined
-      ? Boolean(fileCfg.viewerFirstPerson)
+  version: String(fileCfg.version || process.env.MC_VERSION || '1.21.11').trim(),
+  auth: String(fileCfg.auth || process.env.MC_AUTH || 'offline').trim(),
+  hitsToFight: Number(fileCfg.hitsToFight ?? process.env.HITS_TO_FIGHT ?? 2),
+  viewerPort: Number(fileCfg.viewerPort ?? process.env.VIEWER_PORT ?? 3007),
+  viewerFirstPerson: fileCfg.viewerFirstPerson !== undefined
+    ? Boolean(fileCfg.viewerFirstPerson)
+    : process.env.VIEWER_FIRST_PERSON !== undefined
+      ? process.env.VIEWER_FIRST_PERSON === 'true'
       : true,
-  webPort: Number(process.env.WEB_PORT || fileCfg.webPort || 3008),
-  chatPrefix: process.env.MC_CHAT_PREFIX || fileCfg.chatPrefix || '!',
+  webPort: Number(fileCfg.webPort ?? process.env.WEB_PORT ?? 3008),
+  chatPrefix: String(fileCfg.chatPrefix || process.env.MC_CHAT_PREFIX || '!').trim(),
   allowedChatUsers: Array.isArray(fileCfg.allowedChatUsers) ? fileCfg.allowedChatUsers : [],
 };
 
@@ -106,7 +116,7 @@ function getBotSnapshot() {
     username: currentUsername,
     altsPool: cfg.usernames,
     bannedAlts: Array.from(bannedNames),
-    server: `${cfg.host}:${cfg.port}`,
+    server: cfg.host ? `${cfg.host}:${cfg.port}` : 'not set',
     version: cfg.version,
     auth: cfg.auth,
     position: pos,
@@ -246,7 +256,7 @@ function scheduleReconnect(reason = '', rotateOnBan = false) {
   const delayMs = Math.min(baseMs * Math.pow(1.35, Math.min(reconnectAttempt, 5)), 60000);
   const seconds = Math.round(delayMs / 1000);
 
-  log(`Rejoining "${currentUsername}" -> ${cfg.host}:${cfg.port} in ${seconds}s...`);
+  log(`Rejoining "${currentUsername}" -> ${cfg.host || '<no-host>'}:${cfg.port} in ${seconds}s...`);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connectBot();
@@ -288,6 +298,11 @@ function connectBot() {
   if (shuttingDown || isConnecting) return;
   clearReconnectTimer();
   teardownCurrentBot();
+
+  if (!cfg.host) {
+    log('No host configured in config.json or MC_HOST. Set "host" in config.json and restart.');
+    return;
+  }
 
   isConnecting = true;
   log(`Target server: ${cfg.host}:${cfg.port} | Connecting ${currentUsername} (v${cfg.version}, auth=${cfg.auth})...`);
