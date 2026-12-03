@@ -1,7 +1,13 @@
-// index.js - 24/7 mineflayer entry with throttle backoff & alt account rotation on ban
+// index.js - 24/7 mineflayer entry with 3D viewer, live web screen, throttle backoff & alt rotation
+const http = require('http');
 const mineflayer = require('mineflayer');
 const { pathfinder } = require('mineflayer-pathfinder');
 const { startBrain } = require('./brain');
+
+let mineflayerViewer = null;
+try {
+  ({ mineflayer: mineflayerViewer } = require('prismarine-viewer'));
+} catch (_) {}
 
 const ALT_USERNAMES = [
   'Ukndf',
@@ -19,6 +25,8 @@ const cfg = {
   version: process.env.MC_VERSION || '1.21.11',
   auth: process.env.MC_AUTH || 'offline',
   hitsToFight: Number(process.env.HITS_TO_FIGHT || 2),
+  viewerPort: Number(process.env.VIEWER_PORT || 3007),
+  webPort: Number(process.env.WEB_PORT || 3008),
 };
 
 const log = (msg) => {
@@ -33,7 +41,87 @@ let altIndex = 0;
 let currentUsername = cfg.usernames[0] || 'Ukndf';
 let isConnecting = false;
 let shuttingDown = false;
+let viewerStarted = false;
 const bannedNames = new Set();
+const recentLogs = [];
+
+function pushLog(line) {
+  recentLogs.push(`[${new Date().toISOString().slice(11, 19)}] ${line}`);
+  if (recentLogs.length > 80) recentLogs.shift();
+}
+
+const origConsoleLog = console.log.bind(console);
+console.log = (...args) => {
+  const text = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+  pushLog(text);
+  origConsoleLog(...args);
+};
+
+function startLiveWebScreen() {
+  const server = http.createServer((req, res) => {
+    const b = activeBot;
+    const pos = b && b.entity && b.entity.position
+      ? `${b.entity.position.x.toFixed(1)}, ${b.entity.position.y.toFixed(1)}, ${b.entity.position.z.toFixed(1)}`
+      : 'not spawned';
+    const inv = b && b.inventory
+      ? b.inventory.items().map((i) => `${i.name} x${i.count}`).join(', ') || 'empty'
+      : 'none';
+
+    const payload = {
+      connected: !!(b && b.entity),
+      username: currentUsername,
+      server: `${cfg.host}:${cfg.port}`,
+      version: cfg.version,
+      position: pos,
+      hp: b && b.health !== undefined ? b.health : null,
+      food: b && b.food !== undefined ? b.food : null,
+      inventory: inv,
+      viewer3DUrl: viewerStarted ? `http://localhost:${cfg.viewerPort}` : '3D viewer not active (run npm i prismarine-viewer locally)',
+      logs: recentLogs,
+    };
+
+    if (req.url === '/api/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload, null, 2));
+      return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Live Screen - ${currentUsername}</title>
+  <meta http-equiv="refresh" content="2" />
+  <style>
+    body { font-family: monospace; background: #0f1117; color: #e6edf3; padding: 20px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+    pre { white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; }
+    a { color: #58a6ff; }
+  </style>
+</head>
+<body>
+  <h2>Bot Live Monitor</h2>
+  <div class="card">
+    <div><b>Bot:</b> ${payload.username} | <b>Connected:</b> ${payload.connected}</div>
+    <div><b>Server:</b> ${payload.server} (${payload.version})</div>
+    <div><b>Pos:</b> ${payload.position} | <b>HP:</b> ${payload.hp} | <b>Food:</b> ${payload.food}</div>
+    <div><b>Inventory:</b> ${payload.inventory}</div>
+    <div><b>3D Viewer:</b> ${viewerStarted ? `<a href="http://localhost:${cfg.viewerPort}" target="_blank">http://localhost:${cfg.viewerPort}</a>` : payload.viewer3DUrl}</div>
+  </div>
+  <div class="card">
+    <b>Live Logs</b>
+    <pre>${recentLogs.join('\n').replace(/</g, '&lt;')}</pre>
+  </div>
+</body>
+</html>`);
+  });
+
+  server.on('error', () => {});
+  server.listen(cfg.webPort, '0.0.0.0', () => {
+    origConsoleLog(`[web] Live bot screen running at http://localhost:${cfg.webPort}`);
+  });
+}
 
 function pickNextUsername(rotateBecauseBan = false) {
   const pool = cfg.usernames.length ? cfg.usernames : ALT_USERNAMES;
@@ -52,7 +140,6 @@ function pickNextUsername(rotateBecauseBan = false) {
     }
   }
 
-  // Agar sab names try ho chuke hain toh reset karke agla rotate karo
   bannedNames.clear();
   altIndex = (altIndex + 1) % pool.length;
   currentUsername = pool[altIndex];
@@ -161,6 +248,16 @@ function connectBot() {
     reconnectAttempt = 0;
     log(`Spawned as "${currentUsername}" at ${bot.entity && bot.entity.position ? bot.entity.position.floored().toString() : 'unknown'}`);
 
+    if (!viewerStarted && typeof mineflayerViewer === 'function') {
+      try {
+        mineflayerViewer(bot, { port: cfg.viewerPort, firstPerson: true });
+        viewerStarted = true;
+        log(`3D viewer started at http://localhost:${cfg.viewerPort}`);
+      } catch (err) {
+        log(`3D viewer warning: ${err && err.message ? err.message : err}`);
+      }
+    }
+
     if (!activeBrain && !shuttingDown) {
       try {
         activeBrain = startBrain(bot, { ...cfg, username: currentUsername }, (m) => console.log(`[brain] ${m}`));
@@ -219,4 +316,5 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   });
 }
 
+startLiveWebScreen();
 connectBot();
