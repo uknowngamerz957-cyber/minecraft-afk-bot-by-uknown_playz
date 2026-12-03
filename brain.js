@@ -1,4 +1,4 @@
-// brain.js - complete 6-stage survival brain with gear, skills & optional 30s AI advisor
+// brain.js - 24/7 resilient 6-stage survival brain with auto-recovery, gear, skills & 30s AI advisor
 const { Movements, goals } = require('mineflayer-pathfinder');
 const { Vec3 } = require('vec3');
 const gear = require('./gear');
@@ -97,6 +97,7 @@ function startBrain(bot, cfg = {}, log = console.log) {
     waiting: false,
     houseMatsDone: false,
     aiAdvice: '',
+    lastAliveAt: Date.now(),
   };
   const ctx = { bot, log, movements, state };
   const costMap = S.COST || FALLBACK_COST;
@@ -160,6 +161,7 @@ function startBrain(bot, cfg = {}, log = console.log) {
 
   bot.on('health', () => {
     try {
+      state.lastAliveAt = Date.now();
       if (bot.health < lastHealth) {
         gear.eatIfNeeded(bot).catch(() => {});
         const attacker = nearestPlayer(6);
@@ -175,6 +177,16 @@ function startBrain(bot, cfg = {}, log = console.log) {
       }
     } catch (_) {}
     lastHealth = bot.health;
+  });
+
+  bot.on('respawn', () => {
+    state.combat = false;
+    state.digging = false;
+    state.rescue = false;
+    state.waiting = false;
+    state.lastAliveAt = Date.now();
+    stopControls();
+    try { bot.pathfinder.setGoal(null); } catch (_) {}
   });
 
   function aimAt(targetVec) {
@@ -334,6 +346,22 @@ function startBrain(bot, cfg = {}, log = console.log) {
   timers.push(setInterval(() => { gear.eatIfNeeded(bot).catch(() => {}); }, 600));
   timers.push(setInterval(() => { gear.equipBestArmor(bot).catch(() => {}); }, 2500));
 
+  // 24/7 anti-freeze & keep-alive guard
+  timers.push(setInterval(() => {
+    try {
+      if (state.stopped) return;
+      if (bot.entity && bot.health > 0) {
+        state.lastAliveAt = Date.now();
+      } else if (Date.now() - state.lastAliveAt > 20000) {
+        state.digging = false;
+        state.rescue = false;
+        state.waiting = false;
+        stopControls();
+        try { bot.pathfinder.setGoal(null); } catch (_) {}
+      }
+    } catch (_) {}
+  }, 5000));
+
   let lastPos = null;
   let lastMoveAt = Date.now();
   let stuckCount = 0;
@@ -365,257 +393,4 @@ function startBrain(bot, cfg = {}, log = console.log) {
       bot.pathfinder.setGoal(null);
       stopControls();
 
-      if (inWater && typeof S.escapeWater === 'function') await S.escapeWater(ctx);
-      else if (onLeaves && typeof S.descendFromLeaves === 'function') await S.descendFromLeaves(ctx);
-      else {
-        await climbOutOfHole();
-        if (typeof S.wiggle === 'function') await S.wiggle(ctx);
-        if (stuckCount >= 2 && !state.combat) await S.explore(ctx, 32);
-      }
-    } catch (e) {
-      if (!(e && e.message === 'STOPPED')) log(`unstuck error: ${e && e.message}`);
-    } finally {
-      state.rescue = false;
-    }
-  }, 1200));
-
-  timers.push(setInterval(() => {
-    const now = Date.now();
-    for (const [id, t] of ignore) {
-      if (t < now) ignore.delete(id);
-    }
-    if (state.badBlocks && typeof state.badBlocks.prune === 'function') state.badBlocks.prune();
-  }, 20000));
-
-  let advisor = null;
-  if (typeof startEvery30SecAdvisor === 'function') {
-    advisor = startEvery30SecAdvisor(bot, log, {
-      intervalMs: 30000,
-      onAdvice: (res) => {
-        if (res && res.advice) state.aiAdvice = res.advice;
-      },
-    });
-  }
-
-  const have = (n) => S.itemCount(bot, n);
-  const logsWorth = () => S.countWhere(bot, S.isLog) + Math.floor(S.countWhere(bot, S.isPlanks) / 4);
-  const stonePool = () => S.countWhere(bot, S.isCobble) + have('stone');
-  const rawOrCookedFood = () => gear.foodCount(bot) + have('beef') + have('porkchop') + have('mutton') + have('chicken') + have('rabbit');
-
-  function hasFurnaceNearbyOrInv() {
-    if (have('furnace') > 0) return true;
-    const def = bot.registry && bot.registry.blocksByName && bot.registry.blocksByName.furnace;
-    return !!(def && bot.findBlock({ matching: def.id, maxDistance: 24 }));
-  }
-
-  function missingIron() {
-    const m = [];
-    if (S.toolTier(bot, 'pickaxe') < 3) m.push('iron_pickaxe');
-    if (S.toolTier(bot, 'axe') < 3) m.push('iron_axe');
-    if (S.toolTier(bot, 'sword') < 3) m.push('iron_sword');
-    for (const piece of ['helmet', 'chestplate', 'leggings', 'boots']) {
-      if (!S.hasArmorPiece(bot, piece, 3)) m.push('iron_' + piece);
-    }
-    return m;
-  }
-
-  function missingDiamond() {
-    const m = [];
-    if (S.toolTier(bot, 'pickaxe') < 4) m.push('diamond_pickaxe');
-    if (S.toolTier(bot, 'axe') < 4) m.push('diamond_axe');
-    if (S.toolTier(bot, 'sword') < 4) m.push('diamond_sword');
-    for (const piece of ['helmet', 'chestplate', 'leggings', 'boots']) {
-      if (!S.hasArmorPiece(bot, piece, 4)) m.push('diamond_' + piece);
-    }
-    return m;
-  }
-
-  async function maybeLootAndBread(wantBread = 4) {
-    if (typeof S.lootChests === 'function') await S.lootChests(ctx, 48, 4).catch(() => {});
-    if (typeof S.craftBreadFromHay === 'function') await S.craftBreadFromHay(ctx, wantBread).catch(() => {});
-  }
-
-  async function maybeCraftExtras() {
-    if (typeof S.craftAllAvailable === 'function') await S.craftAllAvailable(ctx).catch(() => {});
-  }
-
-  const STAGES = [
-    {
-      name: '1. wood + wooden pickaxe',
-      done: () => S.toolTier(bot, 'pickaxe') >= 1,
-      run: async () => {
-        await maybeLootAndBread(4);
-        if (logsWorth() < 6) {
-          await S.collect(ctx, LOG_NAMES, 8, logsWorth, { canDig: true, maxAbove: 8, maxDistance: 64 });
-        }
-        if (logsWorth() < 3) {
-          await S.explore(ctx, 40);
-          return false;
-        }
-        const ok = await S.craftTool(ctx, 'wooden_pickaxe');
-        await maybeCraftExtras();
-        await gear.equipBestWeapon(bot);
-        return ok || S.toolTier(bot, 'pickaxe') >= 1;
-      },
-    },
-    {
-      name: '2. 32 stone + stone axe, sword, pickaxe',
-      done: () => S.toolTier(bot, 'axe') >= 2 && S.toolTier(bot, 'sword') >= 2 && S.toolTier(bot, 'pickaxe') >= 2,
-      run: async () => {
-        await maybeLootAndBread(4);
-        if (stonePool() < 32) {
-          await S.collect(ctx, ['stone', 'cobblestone', 'cobbled_deepslate'], 32, stonePool, { maxDistance: 56 });
-        }
-        if (S.toolTier(bot, 'pickaxe') < 2) await S.craftTool(ctx, 'stone_pickaxe');
-        if (S.toolTier(bot, 'axe') < 2) await S.craftTool(ctx, 'stone_axe');
-        if (S.toolTier(bot, 'sword') < 2) await S.craftTool(ctx, 'stone_sword');
-        await maybeCraftExtras();
-        await gear.equipBestWeapon(bot);
-        return S.toolTier(bot, 'axe') >= 2 && S.toolTier(bot, 'sword') >= 2 && S.toolTier(bot, 'pickaxe') >= 2;
-      },
-    },
-    {
-      name: '3. food + furnace + cook food',
-      done: () => gear.foodCount(bot) >= 4 && hasFurnaceNearbyOrInv(),
-      run: async () => {
-        await maybeLootAndBread(6);
-        if (rawOrCookedFood() < 4) {
-          await S.hunt(ctx, 4);
-        }
-        if (have('furnace') === 0) {
-          if (stonePool() < 8) {
-            await S.collect(ctx, ['stone', 'cobblestone', 'cobbled_deepslate'], 8, stonePool, { maxDistance: 48 });
-          }
-          await S.craftTool(ctx, 'furnace');
-        }
-        await S.cookMeat(ctx);
-        return gear.foodCount(bot) >= 4 && hasFurnaceNearbyOrInv();
-      },
-    },
-    {
-      name: '4. find iron + iron gear',
-      done: () => missingIron().length === 0,
-      run: async () => {
-        await maybeLootAndBread(4);
-        const missing = missingIron();
-        const ingotsNeeded = missing.reduce((sum, n) => sum + ((costMap[n] && costMap[n].iron) || 0), 0);
-        const stock = () => have('raw_iron') + have('iron_ingot');
-        if (stock() < ingotsNeeded) {
-          if (have('coal') + have('charcoal') < 4 && S.countWhere(bot, S.isLog) < 8) {
-            await S.collect(ctx, COAL_ORES, 4, () => have('coal'), { maxDistance: 56 });
-          }
-          await S.collect(ctx, IRON_ORES, ingotsNeeded, stock, { maxDistance: 84 });
-        }
-        if (have('raw_iron') > 0) await S.smelt(ctx, 'raw_iron', 'iron_ingot', have('raw_iron'));
-        for (const name of missing) {
-          if (have('iron_ingot') >= ((costMap[name] && costMap[name].iron) || 0)) {
-            await S.craftTool(ctx, name);
-          }
-        }
-        await maybeCraftExtras();
-        await gear.equipBestArmor(bot);
-        await gear.equipBestWeapon(bot);
-        return missingIron().length === 0;
-      },
-    },
-    {
-      name: '5. collect house materials',
-      done: () => state.houseMatsDone || S.countWhere(bot, (n) => HOUSE_MAT_NAMES.includes(n)) >= 48,
-      run: async () => {
-        await maybeLootAndBread(4);
-        const haveMats = () => S.countWhere(bot, (n) => HOUSE_MAT_NAMES.includes(n));
-        if (haveMats() < 48) {
-          await S.collect(ctx, ['stone', 'cobblestone', 'cobbled_deepslate', 'dirt'], 48, haveMats, { canDig: true, maxDistance: 56 });
-        }
-        if (haveMats() >= 48) {
-          state.houseMatsDone = true;
-          return true;
-        }
-        return false;
-      },
-    },
-    {
-      name: '6. diamond gear',
-      done: () => missingDiamond().length === 0,
-      run: async () => {
-        if (S.toolTier(bot, 'pickaxe') < 3) return false;
-        await maybeLootAndBread(4);
-        const missing = missingDiamond();
-        const diamondsNeeded = missing.reduce((sum, n) => sum + ((costMap[n] && costMap[n].diamond) || 0), 0);
-        if (have('diamond') < diamondsNeeded) {
-          await S.collect(ctx, DIAMOND_ORES, diamondsNeeded, () => have('diamond'), { maxDistance: 96 });
-        }
-        for (const name of missing) {
-          if (have('diamond') >= ((costMap[name] && costMap[name].diamond) || 0)) {
-            await S.craftTool(ctx, name);
-          }
-        }
-        await maybeCraftExtras();
-        await gear.equipBestArmor(bot);
-        await gear.equipBestWeapon(bot);
-        return missingDiamond().length === 0;
-      },
-    },
-  ];
-
-  let currentStage = '1. wood + wooden pickaxe';
-
-  async function mainLoop() {
-    try {
-      if (bot.waitForChunksToLoad) {
-        await Promise.race([bot.waitForChunksToLoad(), S.sleep(4000)]);
-      }
-    } catch (_) {}
-    await S.sleep(100);
-    log('New 6-stage brain started');
-
-    while (!state.stopped) {
-      try {
-        if (!bot.entity || bot.health <= 0) {
-          await S.sleep(600);
-          continue;
-        }
-        const stage = STAGES.find((s) => !s.done());
-        if (!stage) {
-          log('All 6 stages complete');
-          await S.sleep(3000);
-          continue;
-        }
-        currentStage = stage.name;
-        log(`Stage: ${stage.name}`);
-        const ok = await stage.run();
-        if (!ok) {
-          await climbOutOfHole();
-          await S.explore(ctx, 36);
-        }
-      } catch (e) {
-        if (e && e.message === 'STOPPED') return;
-        log(`Error: ${e && e.stack ? e.stack.split('\n').slice(0, 2).join(' | ') : e}`);
-        await S.sleep(600);
-      }
-    }
-  }
-
-  timers.push(setInterval(() => {
-    try {
-      log(
-        `status | stage=${currentStage} | hp=${bot.health} food=${bot.food} | ` +
-        `logs=${S.countWhere(bot, S.isLog)} stone=${stonePool()} ` +
-        `iron=${have('iron_ingot') + have('raw_iron')} dia=${have('diamond')} | ` +
-        `axe=${S.toolTier(bot, 'axe')} sword=${S.toolTier(bot, 'sword')} pick=${S.toolTier(bot, 'pickaxe')}`
-      );
-    } catch (_) {}
-  }, 15000));
-
-  mainLoop();
-
-  return {
-    stop() {
-      state.stopped = true;
-      if (advisor && typeof advisor.stop === 'function') advisor.stop();
-      for (const t of timers) clearInterval(t);
-    },
-  };
-}
-
-module.exports = { startBrain };
+      if
