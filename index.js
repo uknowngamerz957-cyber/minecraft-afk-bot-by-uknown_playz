@@ -1,4 +1,6 @@
-// index.js - 24/7 mineflayer entry with 3D viewer, live web screen, throttle backoff & alt rotation
+// index.js - full 24/7 mineflayer entry: config/env, alt rotation, throttle backoff, chat cmds, 3D viewer & web screen
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const mineflayer = require('mineflayer');
 const { pathfinder } = require('mineflayer-pathfinder');
@@ -9,6 +11,16 @@ try {
   ({ mineflayer: mineflayerViewer } = require('prismarine-viewer'));
 } catch (_) {}
 
+let fileCfg = {};
+const cfgPath = path.join(__dirname, 'config.json');
+if (fs.existsSync(cfgPath)) {
+  try {
+    fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch (err) {
+    console.log(`[bot] config.json read warning: ${err.message}`);
+  }
+}
+
 const ALT_USERNAMES = [
   'Ukndf',
   'RANDOM_GAMMES',
@@ -17,16 +29,25 @@ const ALT_USERNAMES = [
 ];
 
 const cfg = {
-  host: process.env.MC_HOST || 'privatesmp-14sP.aternos.me',
-  port: Number(process.env.MC_PORT || 25565),
+  host: process.env.MC_HOST || fileCfg.host || fileCfg.ip || 'privatesmp-14sP.aternos.me',
+  port: Number(process.env.MC_PORT || fileCfg.port || 25565),
   usernames: process.env.MC_USERNAMES
     ? process.env.MC_USERNAMES.split(',').map((s) => s.trim()).filter(Boolean)
-    : ALT_USERNAMES,
-  version: process.env.MC_VERSION || '1.21.11',
-  auth: process.env.MC_AUTH || 'offline',
-  hitsToFight: Number(process.env.HITS_TO_FIGHT || 2),
-  viewerPort: Number(process.env.VIEWER_PORT || 3007),
-  webPort: Number(process.env.WEB_PORT || 3008),
+    : Array.isArray(fileCfg.usernames) && fileCfg.usernames.length
+      ? fileCfg.usernames
+      : ALT_USERNAMES,
+  version: process.env.MC_VERSION || fileCfg.version || '1.21.11',
+  auth: process.env.MC_AUTH || fileCfg.auth || 'offline',
+  hitsToFight: Number(process.env.HITS_TO_FIGHT || fileCfg.hitsToFight || 2),
+  viewerPort: Number(process.env.VIEWER_PORT || fileCfg.viewerPort || 3007),
+  viewerFirstPerson: process.env.VIEWER_FIRST_PERSON !== undefined
+    ? process.env.VIEWER_FIRST_PERSON === 'true'
+    : fileCfg.viewerFirstPerson !== undefined
+      ? Boolean(fileCfg.viewerFirstPerson)
+      : true,
+  webPort: Number(process.env.WEB_PORT || fileCfg.webPort || 3008),
+  chatPrefix: process.env.MC_CHAT_PREFIX || fileCfg.chatPrefix || '!',
+  allowedChatUsers: Array.isArray(fileCfg.allowedChatUsers) ? fileCfg.allowedChatUsers : [],
 };
 
 const log = (msg) => {
@@ -38,16 +59,19 @@ let activeBrain = null;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let altIndex = 0;
-let currentUsername = cfg.usernames[0] || 'Ukndf';
 let isConnecting = false;
 let shuttingDown = false;
 let viewerStarted = false;
+let startedAt = Date.now();
+let lastSpawnAt = null;
+let currentUsername = cfg.usernames[0] || 'Ukndf';
+
 const bannedNames = new Set();
 const recentLogs = [];
 
 function pushLog(line) {
   recentLogs.push(`[${new Date().toISOString().slice(11, 19)}] ${line}`);
-  if (recentLogs.length > 80) recentLogs.shift();
+  if (recentLogs.length > 120) recentLogs.shift();
 }
 
 const origConsoleLog = console.log.bind(console);
@@ -57,32 +81,55 @@ console.log = (...args) => {
   origConsoleLog(...args);
 };
 
+function formatDuration(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${h}h ${m}m ${s}s`;
+}
+
+function getBotSnapshot() {
+  const b = activeBot;
+  const pos = b && b.entity && b.entity.position
+    ? `${b.entity.position.x.toFixed(1)}, ${b.entity.position.y.toFixed(1)}, ${b.entity.position.z.toFixed(1)}`
+    : 'not spawned';
+
+  const invItems = b && b.inventory
+    ? b.inventory.items().map((i) => `${i.name} x${i.count}`)
+    : [];
+
+  return {
+    connected: !!(b && b.entity),
+    isConnecting,
+    shuttingDown,
+    username: currentUsername,
+    altsPool: cfg.usernames,
+    bannedAlts: Array.from(bannedNames),
+    server: `${cfg.host}:${cfg.port}`,
+    version: cfg.version,
+    auth: cfg.auth,
+    position: pos,
+    hp: b && b.health !== undefined ? b.health : null,
+    food: b && b.food !== undefined ? b.food : null,
+    reconnectAttempt,
+    uptime: formatDuration(Date.now() - startedAt),
+    lastSpawnAgo: lastSpawnAt ? formatDuration(Date.now() - lastSpawnAt) : 'never',
+    inventory: invItems.length ? invItems.join(', ') : 'empty',
+    viewer3DUrl: viewerStarted
+      ? `http://localhost:${cfg.viewerPort}`
+      : '3D viewer not active (run npm i prismarine-viewer locally)',
+    logs: recentLogs,
+  };
+}
+
 function startLiveWebScreen() {
   const server = http.createServer((req, res) => {
-    const b = activeBot;
-    const pos = b && b.entity && b.entity.position
-      ? `${b.entity.position.x.toFixed(1)}, ${b.entity.position.y.toFixed(1)}, ${b.entity.position.z.toFixed(1)}`
-      : 'not spawned';
-    const inv = b && b.inventory
-      ? b.inventory.items().map((i) => `${i.name} x${i.count}`).join(', ') || 'empty'
-      : 'none';
-
-    const payload = {
-      connected: !!(b && b.entity),
-      username: currentUsername,
-      server: `${cfg.host}:${cfg.port}`,
-      version: cfg.version,
-      position: pos,
-      hp: b && b.health !== undefined ? b.health : null,
-      food: b && b.food !== undefined ? b.food : null,
-      inventory: inv,
-      viewer3DUrl: viewerStarted ? `http://localhost:${cfg.viewerPort}` : '3D viewer not active (run npm i prismarine-viewer locally)',
-      logs: recentLogs,
-    };
+    const snap = getBotSnapshot();
 
     if (req.url === '/api/state') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(payload, null, 2));
+      res.end(JSON.stringify(snap, null, 2));
       return;
     }
 
@@ -91,33 +138,45 @@ function startLiveWebScreen() {
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>Bot Live Screen - ${currentUsername}</title>
+  <title>Bot Live Screen - ${snap.username}</title>
   <meta http-equiv="refresh" content="2" />
   <style>
     body { font-family: monospace; background: #0f1117; color: #e6edf3; padding: 20px; }
     .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
-    pre { white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+    pre { white-space: pre-wrap; word-break: break-word; max-height: 460px; overflow: auto; }
     a { color: #58a6ff; }
+    .ok { color: #3fb950; }
+    .warn { color: #d29922; }
   </style>
 </head>
 <body>
   <h2>Bot Live Monitor</h2>
+  <div class="card grid">
+    <div><b>Bot:</b> ${snap.username} <span class="${snap.connected ? 'ok' : 'warn'}">(${snap.connected ? 'ONLINE' : 'OFFLINE'})</span></div>
+    <div><b>Target Server:</b> ${snap.server} (${snap.version})</div>
+    <div><b>Pos:</b> ${snap.position}</div>
+    <div><b>HP / Food:</b> ${snap.hp ?? '-'} / ${snap.food ?? '-'}</div>
+    <div><b>Uptime:</b> ${snap.uptime} | <b>Last Spawn:</b> ${snap.lastSpawnAgo}</div>
+    <div><b>Banned Alts:</b> ${snap.bannedAlts.length ? snap.bannedAlts.join(', ') : 'none'}</div>
+  </div>
   <div class="card">
-    <div><b>Bot:</b> ${payload.username} | <b>Connected:</b> ${payload.connected}</div>
-    <div><b>Server:</b> ${payload.server} (${payload.version})</div>
-    <div><b>Pos:</b> ${payload.position} | <b>HP:</b> ${payload.hp} | <b>Food:</b> ${payload.food}</div>
-    <div><b>Inventory:</b> ${payload.inventory}</div>
-    <div><b>3D Viewer:</b> ${viewerStarted ? `<a href="http://localhost:${cfg.viewerPort}" target="_blank">http://localhost:${cfg.viewerPort}</a>` : payload.viewer3DUrl}</div>
+    <div><b>Inventory:</b> ${snap.inventory}</div>
+    <div style="margin-top:6px;"><b>3D Viewer:</b> ${viewerStarted ? `<a href="http://localhost:${cfg.viewerPort}" target="_blank">http://localhost:${cfg.viewerPort}</a>` : snap.viewer3DUrl}</div>
+    <div style="margin-top:6px;"><b>JSON API:</b> <a href="/api/state" target="_blank">/api/state</a></div>
   </div>
   <div class="card">
     <b>Live Logs</b>
-    <pre>${recentLogs.join('\n').replace(/</g, '&lt;')}</pre>
+    <pre>${snap.logs.join('\n').replace(/</g, '&lt;')}</pre>
   </div>
 </body>
 </html>`);
   });
 
-  server.on('error', () => {});
+  server.on('error', (err) => {
+    origConsoleLog(`[web] Web screen warning: ${err.message}`);
+  });
+
   server.listen(cfg.webPort, '0.0.0.0', () => {
     origConsoleLog(`[web] Live bot screen running at http://localhost:${cfg.webPort}`);
   });
@@ -143,12 +202,12 @@ function pickNextUsername(rotateBecauseBan = false) {
   bannedNames.clear();
   altIndex = (altIndex + 1) % pool.length;
   currentUsername = pool[altIndex];
-  log(`All listed accounts tried once; cycling back to "${currentUsername}".`);
+  log(`All listed accounts cycled once; trying "${currentUsername}" again.`);
   return currentUsername;
 }
 
 function isBanMessage(text = '') {
-  return /\bban\b|\bbanned\b|\byou are banned\b|\bpermanently banned\b|\bblacklist\b|\bblacklisted\b/i.test(text);
+  return /\bban\b|\bbanned\b|\byou are banned\b|\bpermanently banned\b|\bblacklist\b|\bblacklisted\b|\bsuspended\b/i.test(text);
 }
 
 function clearReconnectTimer() {
@@ -187,11 +246,42 @@ function scheduleReconnect(reason = '', rotateOnBan = false) {
   const delayMs = Math.min(baseMs * Math.pow(1.35, Math.min(reconnectAttempt, 5)), 60000);
   const seconds = Math.round(delayMs / 1000);
 
-  log(`Rejoining as "${currentUsername}" in ${seconds}s...`);
+  log(`Rejoining "${currentUsername}" -> ${cfg.host}:${cfg.port} in ${seconds}s...`);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connectBot();
   }, delayMs);
+}
+
+function handleChatCommand(bot, username, message) {
+  if (!username || username === bot.username) return;
+  if (cfg.allowedChatUsers.length && !cfg.allowedChatUsers.includes(username)) return;
+  if (!message.startsWith(cfg.chatPrefix)) return;
+
+  const args = message.slice(cfg.chatPrefix.length).trim().split(/\s+/);
+  const cmd = (args.shift() || '').toLowerCase();
+  const pos = bot.entity && bot.entity.position
+    ? `${bot.entity.position.x.toFixed(0)}, ${bot.entity.position.y.toFixed(0)}, ${bot.entity.position.z.toFixed(0)}`
+    : 'unknown';
+
+  try {
+    if (cmd === 'status' || cmd === 'ping') {
+      bot.chat(`HP:${bot.health ?? '?'} Food:${bot.food ?? '?'} Pos:(${pos}) Alt:${currentUsername}`);
+    } else if (cmd === 'pos') {
+      bot.chat(`Position: ${pos}`);
+    } else if (cmd === 'alt') {
+      pickNextUsername(false);
+      bot.chat(`Switching alt to ${currentUsername}...`);
+      teardownCurrentBot();
+      isConnecting = false;
+      scheduleReconnect('manual alt switch', false);
+    } else if (cmd === 'reconnect') {
+      bot.chat('Reconnecting now...');
+      teardownCurrentBot();
+      isConnecting = false;
+      scheduleReconnect('manual reconnect', false);
+    }
+  } catch (_) {}
 }
 
 function connectBot() {
@@ -200,7 +290,7 @@ function connectBot() {
   teardownCurrentBot();
 
   isConnecting = true;
-  log(`Connecting ${currentUsername} to ${cfg.host}:${cfg.port} (version: ${cfg.version}) ...`);
+  log(`Target server: ${cfg.host}:${cfg.port} | Connecting ${currentUsername} (v${cfg.version}, auth=${cfg.auth})...`);
 
   let bot;
   try {
@@ -243,14 +333,23 @@ function connectBot() {
     log('TCP connected to server');
   });
 
+  bot.once('login', () => {
+    log(`Logged in as "${currentUsername}"`);
+  });
+
   bot.once('spawn', () => {
     isConnecting = false;
     reconnectAttempt = 0;
-    log(`Spawned as "${currentUsername}" at ${bot.entity && bot.entity.position ? bot.entity.position.floored().toString() : 'unknown'}`);
+    lastSpawnAt = Date.now();
+    const posStr = bot.entity && bot.entity.position ? bot.entity.position.floored().toString() : 'unknown';
+    log(`Spawned as "${currentUsername}" on ${cfg.host}:${cfg.port} at ${posStr}`);
 
     if (!viewerStarted && typeof mineflayerViewer === 'function') {
       try {
-        mineflayerViewer(bot, { port: cfg.viewerPort, firstPerson: true });
+        mineflayerViewer(bot, {
+          port: cfg.viewerPort,
+          firstPerson: cfg.viewerFirstPerson,
+        });
         viewerStarted = true;
         log(`3D viewer started at http://localhost:${cfg.viewerPort}`);
       } catch (err) {
@@ -265,6 +364,18 @@ function connectBot() {
         log(`Brain start error: ${err && err.message ? err.message : err}`);
       }
     }
+  });
+
+  bot.on('death', () => {
+    log(`Bot "${currentUsername}" died; waiting for respawn...`);
+  });
+
+  bot.on('respawn', () => {
+    log(`Bot "${currentUsername}" respawned.`);
+  });
+
+  bot.on('chat', (username, message) => {
+    handleChatCommand(bot, username, message);
   });
 
   bot.on('kicked', (reason) => {
