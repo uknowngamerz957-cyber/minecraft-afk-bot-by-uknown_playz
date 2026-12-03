@@ -1,5 +1,5 @@
 {
-  "host": "",
+  "host": "Mymcbottest.aternos.me:20063",
   "port": 25565,
   "version": "1.21.11",
   "auth": "offline",
@@ -8,11 +8,5 @@
     "RANDOM_GAMMES",
     "FreefireLofver",
     "Hillfighter001"
-  ],
-  "hitsToFight": 2,
-  "viewerPort": 3007,
-  "viewerFirstPerson": true,
-  "webPort": 3008,
-  "chatPrefix": "!",
-  "allowedChatUsers": []
+  ]
 }
